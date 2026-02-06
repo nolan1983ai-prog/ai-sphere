@@ -1,0 +1,717 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Presence</title>
+    <!-- No external dependencies needed for XSS protection - using DOM APIs -->
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            overflow: hidden;
+            background: #ffffff;
+            font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+        }
+        #canvas { display: block; }
+        .input-area {
+            position: fixed;
+            bottom: 40px;
+            right: 40px;
+            display: flex;
+            gap: 12px;
+            z-index: 100;
+        }
+        .chat-input {
+            width: 500px;
+            padding: 14px 20px;
+            border: 2px solid #ddd;
+            border-radius: 20px;
+            font-size: 16px;
+            outline: none;
+            resize: none;
+            min-height: 50px;
+            max-height: 150px;
+            overflow-y: auto;
+            font-family: inherit;
+        }
+        .chat-input:focus { border-color: #333; }
+        .send-btn {
+            padding: 14px 24px;
+            background: #111;
+            color: white;
+            border: none;
+            border-radius: 30px;
+            cursor: pointer;
+            font-size: 16px;
+        }
+        .send-btn:hover { background: #333; }
+        .send-btn:disabled { background: #999; cursor: not-allowed; }
+        .status {
+            position: fixed;
+            top: 30px;
+            left: 50%;
+            transform: translateX(-50%);
+            font-size: 24px;
+            color: #666;
+            letter-spacing: 2px;
+        }
+        .status.connecting { color: #f59e0b; }
+        .status.connected { color: #10b981; }
+        .status.speaking { color: #3b82f6; }
+        .status.typing { color: #8b5cf6; }
+        .status.listening { color: #ec4899; }
+        .status.error { color: #ef4444; }
+        .response-area {
+            position: fixed;
+            bottom: 100px;
+            left: 50%;
+            transform: translateX(-50%);
+            max-width: 90%;
+            width: 1600px;
+            max-height: 500px;
+            overflow-y: auto;
+            z-index: 50;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            padding: 10px;
+        }
+        .chat-bubble {
+            max-width: 600px;
+            padding: 12px 18px;
+            border-radius: 20px;
+            font-size: 16px;
+            line-height: 1.5;
+            animation: fadeIn 0.3s ease;
+        }
+        .chat-bubble.user {
+            align-self: flex-end;
+            background: rgba(17, 17, 17, 0.9);
+            color: white;
+            border-bottom-right-radius: 6px;
+        }
+        .chat-bubble.assistant {
+            align-self: flex-start;
+            background: rgba(255, 255, 255, 0.9);
+            color: #111;
+            border: 1px solid #ddd;
+            border-bottom-left-radius: 6px;
+        }
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        .setup-modal {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background: rgba(0,0,0,0.8);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            z-index: 200;
+        }
+        .setup-modal.hidden { display: none; }
+        .setup-form {
+            background: white;
+            padding: 40px;
+            border-radius: 20px;
+            max-width: 500px;
+            width: 90%;
+        }
+        .setup-form h2 { margin-bottom: 20px; }
+        .setup-form label { display: block; margin: 15px 0 5px; font-weight: 600; }
+        .setup-form input {
+            width: 100%;
+            padding: 12px;
+            border: 2px solid #ddd;
+            border-radius: 10px;
+            font-size: 14px;
+        }
+        .setup-form button {
+            margin-top: 20px;
+            width: 100%;
+            padding: 14px;
+            background: #111;
+            color: white;
+            border: none;
+            border-radius: 10px;
+            font-size: 16px;
+            cursor: pointer;
+        }
+        .setup-form button:hover { background: #333; }
+        .setup-form .error { color: #ef4444; margin-top: 10px; font-size: 14px; }
+    </style>
+</head>
+<body>
+    <!-- Setup Modal - credentials entered here, not in source -->
+    <div class="setup-modal" id="setupModal">
+        <div class="setup-form">
+            <h2>🦞 AI Presence Setup</h2>
+            <label for="gatewayUrl">Gateway URL</label>
+            <input type="text" id="gatewayUrl" placeholder="ws://127.0.0.1:18789" value="ws://127.0.0.1:18789">
+            <label for="gatewayToken">Gateway Token</label>
+            <input type="password" id="gatewayToken" placeholder="Your gateway token">
+            <label for="sessionKey">Session Key</label>
+            <input type="text" id="sessionKey" placeholder="agent:main:main" value="agent:main:main">
+            <button onclick="startConnection()">Connect</button>
+            <div class="error" id="setupError"></div>
+        </div>
+    </div>
+
+    <div class="status connecting hidden" id="status">CONNECTING...</div>
+    <canvas id="canvas"></canvas>
+    <div class="response-area" id="response" aria-hidden="true"></div>
+    <div class="input-area hidden" id="inputArea">
+        <textarea class="chat-input" id="input" placeholder="Type something..." disabled rows="1"></textarea>
+        <button class="send-btn" id="send" disabled>Send</button>
+    </div>
+
+    <script>
+        // ═══════════════════════════════════════════════════════════════════
+        // Configuration - NO HARDCODED SECRETS
+        // ═══════════════════════════════════════════════════════════════════
+        const CONFIG = {
+            gatewayUrl: '',
+            gatewayToken: '',
+            sessionKey: '',
+            protocolVersion: 3
+        };
+
+        // ═══════════════════════════════════════════════════════════════════
+        // DOM Elements
+        // ═══════════════════════════════════════════════════════════════════
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const input = document.getElementById('input');
+        const sendBtn = document.getElementById('send');
+        const statusEl = document.getElementById('status');
+        const responseEl = document.getElementById('response');
+        const setupModal = document.getElementById('setupModal');
+        const inputArea = document.getElementById('inputArea');
+
+        // ═══════════════════════════════════════════════════════════════════
+        // Setup Modal
+        // ═══════════════════════════════════════════════════════════════════
+        function startConnection() {
+            const url = document.getElementById('gatewayUrl').value.trim();
+            const token = document.getElementById('gatewayToken').value.trim();
+            const session = document.getElementById('sessionKey').value.trim();
+            const errorEl = document.getElementById('setupError');
+            
+            // Validate URL format
+            if (!url || !token || !session) {
+                errorEl.textContent = 'Please fill in all fields';
+                return;
+            }
+            
+            // Basic URL validation
+            if (!url.startsWith('ws://') && !url.startsWith('wss://')) {
+                errorEl.textContent = 'Gateway URL must start with ws:// or wss://';
+                return;
+            }
+            
+            // Session key format validation
+            if (!/^[a-zA-Z0-9:_-]+$/.test(session)) {
+                errorEl.textContent = 'Invalid session key format';
+                return;
+            }
+            
+            CONFIG.gatewayUrl = url;
+            CONFIG.gatewayToken = token;
+            CONFIG.sessionKey = session;
+            
+            // Clear token from input field immediately
+            document.getElementById('gatewayToken').value = '';
+            
+            // Hide modal, show UI
+            setupModal.classList.add('hidden');
+            statusEl.classList.remove('hidden');
+            inputArea.classList.remove('hidden');
+            
+            // Start connection
+            connectGateway();
+        }
+        
+        // Allow Enter key to submit setup form
+        document.getElementById('gatewayToken').addEventListener('keydown', e => {
+            if (e.key === 'Enter') { e.preventDefault(); startConnection(); }
+        });
+        document.getElementById('sessionKey').addEventListener('keydown', e => {
+            if (e.key === 'Enter') { e.preventDefault(); startConnection(); }
+        });
+
+        // ═══════════════════════════════════════════════════════════════════
+        // State
+        // ═══════════════════════════════════════════════════════════════════
+        let width, height;
+        let particles = [];
+        const PARTICLE_COUNT = 500;
+        const PARTICLE_SIZE = 2;
+        const DEPTH = 200;
+        
+        let isSpeaking = false;
+        let speakingTime = 0;
+        let idleTime = 0;
+
+        let ws = null;
+        let isConnected = false;
+        let pendingRequests = new Map();
+        let currentRunId = null;
+        let responseBuffer = '';
+
+        // ═══════════════════════════════════════════════════════════════════
+        // Status Updates
+        // ═══════════════════════════════════════════════════════════════════
+        function setStatus(text, state) {
+            statusEl.textContent = text;
+            statusEl.className = 'status ' + state;
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // Particle System
+        // ═══════════════════════════════════════════════════════════════════
+        function resize() {
+            width = canvas.width = window.innerWidth;
+            height = canvas.height = window.innerHeight;
+        }
+
+        function initParticles() {
+            particles = [];
+            const centerX = width / 2;
+            const centerY = height / 2 - 300;
+            const radius = 180;
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                const theta = Math.random() * Math.PI * 2;
+                const phi = Math.acos(2 * Math.random() - 1);
+                const r = radius * (0.6 + Math.random() * 0.4);
+                
+                const x = r * Math.sin(phi) * Math.cos(theta);
+                const y = r * Math.sin(phi) * Math.sin(theta);
+                const z = r * Math.cos(phi);
+                
+                particles.push({
+                    baseX: x, baseY: y, baseZ: z,
+                    x: centerX + x, y: centerY + y, z: z,
+                    phase: Math.random() * Math.PI * 2,
+                    speed: 0.5 + Math.random() * 0.5
+                });
+            }
+        }
+
+        function update() {
+            idleTime += 0.008;
+            const centerX = width / 2;
+            const centerY = height / 2 - 300;
+            
+            if (isSpeaking) {
+                speakingTime += 0.12;
+                const reformPhase = Math.max(0, Math.sin(speakingTime * 0.2) * 0.5 + 0.5);
+                const pulse = 1 + Math.sin(speakingTime * 0.5) * 0.3;
+                
+                particles.forEach((p) => {
+                    const scatter = Math.sin(speakingTime * 2 + p.phase) * 40 * (1 - reformPhase * 0.7);
+                    const wave = Math.sin(speakingTime + p.phase) * 30 * pulse;
+                    const wave2 = Math.cos(speakingTime * 0.7 + p.phase) * 20;
+                    const angle = speakingTime * 0.3;
+                    const rotatedX = p.baseX * Math.cos(angle) - p.baseZ * Math.sin(angle);
+                    const rotatedZ = p.baseX * Math.sin(angle) + p.baseZ * Math.cos(angle);
+                    const dx = rotatedX / 100, dy = p.baseY / 100, dz = rotatedZ / 100;
+                    
+                    p.x = centerX + rotatedX * pulse + wave * 0.5 + dx * scatter;
+                    p.y = centerY + p.baseY * pulse + wave2 + dy * scatter;
+                    p.z = rotatedZ * pulse + wave * 0.3 + dz * scatter;
+                });
+            } else {
+                const breathe = 1 + Math.sin(idleTime * 2) * 0.05;
+                particles.forEach((p) => {
+                    const angle = idleTime * p.speed;
+                    const rotatedX = p.baseX * Math.cos(angle) - p.baseZ * Math.sin(angle);
+                    const rotatedZ = p.baseX * Math.sin(angle) + p.baseZ * Math.cos(angle);
+                    const targetX = centerX + rotatedX * breathe;
+                    const targetY = centerY + p.baseY * breathe;
+                    const targetZ = rotatedZ * breathe;
+                    p.x += (targetX - p.x) * 0.03;
+                    p.y += (targetY - p.y) * 0.03;
+                    p.z += (targetZ - p.z) * 0.03;
+                });
+            }
+        }
+
+        function draw() {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, width, height);
+            const sorted = [...particles].sort((a, b) => a.z - b.z);
+            sorted.forEach(p => {
+                const normalizedZ = (p.z + DEPTH) / (DEPTH * 2);
+                const size = PARTICLE_SIZE * (0.6 + normalizedZ * 0.6);
+                const opacity = 0.3 + normalizedZ * 0.7;
+                ctx.fillStyle = `rgba(17, 17, 17, ${opacity})`;
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, Math.max(size, 1), 0, Math.PI * 2);
+                ctx.fill();
+            });
+        }
+
+        function animate() {
+            update();
+            draw();
+            requestAnimationFrame(animate);
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // Text-to-Speech
+        // ═══════════════════════════════════════════════════════════════════
+        let voicesLoaded = false;
+        
+        function loadVoices() {
+            return new Promise(resolve => {
+                const voices = speechSynthesis.getVoices();
+                if (voices.length > 0) { voicesLoaded = true; resolve(voices); return; }
+                speechSynthesis.onvoiceschanged = () => { voicesLoaded = true; resolve(speechSynthesis.getVoices()); };
+                setTimeout(() => resolve(speechSynthesis.getVoices()), 1000);
+            });
+        }
+        
+        if ('speechSynthesis' in window) speechSynthesis.cancel();
+        loadVoices();
+        
+        function getPreferredEnglishVoice() {
+            const voices = speechSynthesis.getVoices();
+            return voices.find(v => v.name === 'Samantha')
+                || voices.find(v => v.name === 'Karen')
+                || voices.find(v => v.lang === 'en-US' && v.localService)
+                || voices.find(v => v.lang.startsWith('en'))
+                || voices[0];
+        }
+        
+        async function speak(text) {
+            if (!('speechSynthesis' in window)) return new Promise(r => setTimeout(r, 2000));
+            if (!voicesLoaded) await loadVoices();
+            
+            return new Promise(resolve => {
+                const voice = getPreferredEnglishVoice();
+                if (!voice) { resolve(); return; }
+                
+                const utterance = new SpeechSynthesisUtterance(text);
+                utterance.voice = voice;
+                utterance.lang = 'en-US';
+                utterance.rate = 0.95;
+                
+                const timeout = setTimeout(() => resolve(), Math.max(text.length * 200, 8000));
+                utterance.onend = () => { clearTimeout(timeout); resolve(); };
+                utterance.onerror = () => { clearTimeout(timeout); resolve(); };
+                
+                setTimeout(() => speechSynthesis.speak(utterance), 50);
+            });
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // Gateway WebSocket
+        // ═══════════════════════════════════════════════════════════════════
+        function generateUUID() {
+            return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+                const r = Math.random() * 16 | 0;
+                return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+            });
+        }
+
+        function sendRequest(method, params) {
+            return new Promise((resolve, reject) => {
+                if (!ws || ws.readyState !== WebSocket.OPEN) { reject(new Error('Not connected')); return; }
+                const id = generateUUID();
+                pendingRequests.set(id, { resolve, reject });
+                ws.send(JSON.stringify({ type: 'req', id, method, params }));
+            });
+        }
+
+        function connectGateway() {
+            setStatus('CONNECTING...', 'connecting');
+            ws = new WebSocket(CONFIG.gatewayUrl);
+
+            ws.onopen = () => {};
+
+            ws.onmessage = (event) => {
+                try { handleMessage(JSON.parse(event.data)); } catch (e) {}
+            };
+
+            ws.onerror = () => setStatus('CONNECTION ERROR', 'error');
+
+            ws.onclose = () => {
+                isConnected = false;
+                input.disabled = true;
+                sendBtn.disabled = true;
+                setStatus('DISCONNECTED', 'error');
+                // Only auto-reconnect if we have credentials
+                if (CONFIG.gatewayToken) {
+                    setTimeout(connectGateway, 3000);
+                } else {
+                    // Token was cleared or never set - show setup modal
+                    setupModal.classList.remove('hidden');
+                    statusEl.classList.add('hidden');
+                    inputArea.classList.add('hidden');
+                }
+            };
+        }
+
+        function handleMessage(data) {
+            if (data.type === 'event') {
+                if (data.event === 'connect.challenge') {
+                    sendRequest('connect', {
+                        minProtocol: CONFIG.protocolVersion,
+                        maxProtocol: CONFIG.protocolVersion,
+                        client: { id: 'ai-presence', displayName: 'AI Presence', version: '1.0.0', platform: 'web', mode: 'webchat' },
+                        caps: [],
+                        auth: { token: CONFIG.gatewayToken }
+                    }).then(() => {
+                        isConnected = true;
+                        input.disabled = false;
+                        sendBtn.disabled = false;
+                        setStatus('CONNECTED', 'connected');
+                    }).catch(() => setStatus('AUTH FAILED', 'error'));
+                    return;
+                }
+                if (data.event === 'chat') handleChatEvent(data.payload);
+            }
+
+            if (data.type === 'res') {
+                const pending = pendingRequests.get(data.id);
+                if (pending) {
+                    pendingRequests.delete(data.id);
+                    data.ok ? pending.resolve(data.payload) : pending.reject(new Error(data.error?.message));
+                }
+            }
+        }
+
+        let pendingFinalTimeout = null;
+        let processedRunIds = [];
+        const MAX_PROCESSED_RUNS = 30;
+        
+        function handleChatEvent(payload) {
+            if (!payload) return;
+            const { runId, state, sessionKey } = payload;
+            
+            if (sessionKey && sessionKey !== CONFIG.sessionKey) return;
+            if (state === 'final' && runId && processedRunIds.includes(runId)) return;
+            
+            if (state === 'final') {
+                if (runId) {
+                    processedRunIds.push(runId);
+                    if (processedRunIds.length > MAX_PROCESSED_RUNS) {
+                        processedRunIds = processedRunIds.slice(-20);
+                    }
+                }
+                if (pendingFinalTimeout) clearTimeout(pendingFinalTimeout);
+                pendingFinalTimeout = setTimeout(() => { pendingFinalTimeout = null; processFinalResponse(); }, 1500);
+            }
+
+            if (state === 'error' || state === 'aborted') {
+                isSpeaking = false;
+                setStatus('CONNECTED', 'connected');
+                input.disabled = false;
+                sendBtn.disabled = false;
+            }
+        }
+
+        function isRawData(text) {
+            if (!text?.trim()) return true;
+            const t = text.trim();
+            return /^[\d\s.,%-]+$/.test(t) || /^\s*[\[{]/.test(t);
+        }
+
+        async function processFinalResponse() {
+            responseBuffer = '';
+            try {
+                const history = await sendRequest('chat.history', { sessionKey: CONFIG.sessionKey, limit: 5 });
+                if (history?.messages?.length > 0) {
+                    const messages = [...history.messages].reverse();
+                    for (const msg of messages) {
+                        if (msg.role === 'assistant' && msg.content) {
+                            for (const part of msg.content) {
+                                if (part.type === 'text' && part.text && !isRawData(part.text)) {
+                                    responseBuffer = part.text.trim();
+                                    break;
+                                }
+                            }
+                            if (responseBuffer) break;
+                        }
+                    }
+                }
+            } catch (e) {}
+            
+            if (responseBuffer.trim()) speakResponse(responseBuffer.trim());
+            else { setStatus('CONNECTED', 'connected'); input.disabled = false; sendBtn.disabled = false; }
+            responseBuffer = '';
+        }
+
+        let lastSpokenText = '';
+        
+        function cleanTextForTTS(text) {
+            return text
+                .replace(/<think>[\s\S]*?<\/think>/gi, '')
+                .replace(/<\/?final>/gi, '')
+                .replace(/[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F600}-\u{1F64F}\u{1F680}-\u{1F6FF}]/gu, '')
+                .replace(/\n+/g, ' ')
+                .trim();
+        }
+        
+        async function speakResponse(text) {
+            const cleanText = cleanTextForTTS(text);
+            const displayText = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<\/?final>/gi, '').trim();
+            
+            if (cleanText === lastSpokenText) return;
+            lastSpokenText = cleanText;
+            
+            isSpeaking = true;
+            speakingTime = 0;
+            setStatus('SPEAKING', 'speaking');
+            addChatBubble(displayText, 'assistant');
+            await speak(cleanText);
+            isSpeaking = false;
+            setStatus('CONNECTED', 'connected');
+            input.disabled = false;
+            sendBtn.disabled = false;
+            input.focus();
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // Chat Bubbles with XSS Protection
+        // ═══════════════════════════════════════════════════════════════════
+        function addChatBubble(text, role) {
+            const bubble = document.createElement('div');
+            bubble.className = `chat-bubble ${role}`;
+            
+            // Use textContent for safety, then process for display
+            // First, clean the text
+            let cleanText = text
+                .replace(/<think>[\s\S]*?<\/think>/gi, '')
+                .replace(/<\/?final>/gi, '');
+            
+            // Create safe HTML by using DOM APIs
+            const fragment = document.createDocumentFragment();
+            const lines = cleanText.split('\n');
+            let inTable = false;
+            let tableEl = null;
+            
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
+                
+                // Check for markdown table
+                if (line.trim().startsWith('|') && line.trim().endsWith('|')) {
+                    if (!inTable) {
+                        inTable = true;
+                        tableEl = document.createElement('table');
+                        tableEl.style.cssText = 'border-collapse:collapse;margin:8px 0;font-size:14px;';
+                    }
+                    if (line.includes('---')) continue;
+                    
+                    const row = document.createElement('tr');
+                    const cells = line.split('|').filter(c => c.trim());
+                    cells.forEach(c => {
+                        const td = document.createElement('td');
+                        td.style.cssText = 'padding:4px 10px;border:1px solid #ccc;';
+                        td.textContent = c.trim();
+                        row.appendChild(td);
+                    });
+                    tableEl.appendChild(row);
+                } else {
+                    if (inTable && tableEl) {
+                        fragment.appendChild(tableEl);
+                        tableEl = null;
+                        inTable = false;
+                    }
+                    
+                    // Process inline formatting safely
+                    const lineEl = document.createElement('span');
+                    let remaining = line.replace(/^[-•]\s*/, '• ');
+                    
+                    // Handle **bold** safely
+                    const parts = remaining.split(/(\*\*.*?\*\*)/g);
+                    parts.forEach(part => {
+                        if (part.startsWith('**') && part.endsWith('**')) {
+                            const strong = document.createElement('strong');
+                            strong.textContent = part.slice(2, -2);
+                            lineEl.appendChild(strong);
+                        } else {
+                            lineEl.appendChild(document.createTextNode(part));
+                        }
+                    });
+                    
+                    if (fragment.childNodes.length > 0) {
+                        fragment.appendChild(document.createElement('br'));
+                    }
+                    fragment.appendChild(lineEl);
+                }
+            }
+            
+            if (inTable && tableEl) {
+                fragment.appendChild(tableEl);
+            }
+            
+            bubble.appendChild(fragment);
+            responseEl.appendChild(bubble);
+            responseEl.scrollTop = responseEl.scrollHeight;
+            
+            while (responseEl.children.length > 6) responseEl.removeChild(responseEl.firstChild);
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // Send Message
+        // ═══════════════════════════════════════════════════════════════════
+        async function handleSend() {
+            const text = input.value.trim();
+            if (!text || !isConnected || isSpeaking) return;
+
+            addChatBubble(text, 'user');
+            input.value = '';
+            input.disabled = true;
+            sendBtn.disabled = true;
+            setStatus('THINKING...', 'connecting');
+
+            const messageWithContext = `[AI Presence Demo - Please respond in English only, keep it brief] ${text}`;
+            
+            try {
+                await sendRequest('chat.send', {
+                    sessionKey: CONFIG.sessionKey,
+                    message: messageWithContext,
+                    idempotencyKey: generateUUID()
+                });
+            } catch (err) {
+                setStatus('CONNECTED', 'connected');
+                input.disabled = false;
+                sendBtn.disabled = false;
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // Event Listeners
+        // ═══════════════════════════════════════════════════════════════════
+        window.addEventListener('resize', () => { resize(); initParticles(); });
+        sendBtn.addEventListener('click', handleSend);
+        input.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); } });
+        
+        let typingTimeout;
+        input.addEventListener('input', () => {
+            // Auto-resize textarea
+            input.style.height = 'auto';
+            input.style.height = Math.min(input.scrollHeight, 150) + 'px';
+            
+            if (input.value.trim() && isConnected && !isSpeaking) {
+                setStatus('TYPING...', 'typing');
+                clearTimeout(typingTimeout);
+                typingTimeout = setTimeout(() => { if (isConnected && !isSpeaking) setStatus('CONNECTED', 'connected'); }, 1500);
+            }
+        });
+
+        // ═══════════════════════════════════════════════════════════════════
+        // Initialize (particles only, connection after setup)
+        // ═══════════════════════════════════════════════════════════════════
+        resize();
+        initParticles();
+        animate();
+    </script>
+</body>
+</html>
